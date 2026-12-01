@@ -31,6 +31,8 @@
 #              If it writes a `<name>-<platform>[.exe]` executable for every platform, the
 #              release gets an upgrade manifest, and may be keyed (see SIGNING below)
 #   after      a command run once the release is public, which cannot fail it; may be repeated
+#   env        `NAME value`, a variable set for the build and staging, and nothing before them;
+#              may be repeated. It may not replace a variable which is already set
 #
 # Two things are deliberately NOT declared, because they can be derived: the library list (the
 # filenames `release.stage` produces) and the version pin (`val <name>Version` in build.mill).
@@ -90,7 +92,7 @@ config() {
 
 # A typo in a key would otherwise be silently ignored — and a mistyped `migration` or `probes`
 # silently drops a gate, which is exactly the kind of failure a release must not have.
-KNOWN=" name title build launcher hints probes migration verify tag assemble after "
+KNOWN=" name title build launcher hints probes migration verify tag assemble after env "
 while read -r key _; do
   [[ -z "$key" || "$key" == \#* ]] && continue
   [[ "$KNOWN" == *" $key "* ]] || fail "$CONFIG: unknown key '$key'"
@@ -535,6 +537,20 @@ rollback() {
   echo "release: fix, then: git tag -d $TAG && git tag -s $TAG && git push --tags" >&2
 }
 
+# What the build is to find in its environment: checked here, the last of the gates, while a
+# mistake still costs nothing, and set below. A name which is already a variable is refused: by
+# now that is every variable of this script and everything the workflow passes it, the tokens
+# among them.
+ENVIRONMENT=()
+while read -r variable value; do
+  [[ -z "$variable" ]] && continue
+  [[ "$variable" =~ ^[A-Za-z_][A-Za-z0-9_]*$ ]] || fail "$CONFIG: 'env $variable' is not a variable's name"
+  [[ -n "$value" ]] || fail "$CONFIG: 'env $variable' has no value"
+  [[ "$variable" != *_RELEASE_VERSION && ! -v "$variable" ]] ||
+    fail "$CONFIG: 'env $variable' would replace a variable the release sets"
+  ENVIRONMENT+=("$variable=$value")
+done < <(config env)
+
 trap rollback EXIT
 
 # ---------------------------- PHASE B: BUILD AND STAGE ----------------------------
@@ -542,6 +558,12 @@ trap rollback EXIT
 # The single source of truth for the version, read by `publishVersion` (a `Task.Input`, so a
 # running Mill daemon sees this export) in every repository's build.mill.
 export "${UPPER}_RELEASE_VERSION=$VERSION"
+
+# The `env` lines of the configuration, for everything from here on.
+for setting in "${ENVIRONMENT[@]}"; do
+  note "environment: $setting"
+  export "$setting"
+done
 
 if [[ -n "$ASSEMBLE" ]]; then
 

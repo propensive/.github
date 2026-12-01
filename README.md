@@ -196,6 +196,7 @@ silently drop a gate.
 | `tag` | the tag prefix, for a repository whose tags are not bare versions (`xek-`), then any earlier prefixes whose tags are releases too (`xeq-`); a first entry of `-` says the tag is the bare version now, the rest naming earlier releases |
 | `assemble` | a command writing the release's assets into `$RELEASE_ASSETS`, in place of the Mill build and `release.stage` |
 | `after` | a command run once the release is public, which cannot fail it; may be repeated |
+| `env` | `NAME value`, a variable set for the build and staging and nothing before them; may be repeated, and may not replace a variable which is already set |
 
 The library list is *not* declared: it is read from the filenames `release.stage` produces. Nor
 is the version pin: `release.sh` looks for `val <name>Version` in `build.mill` itself.
