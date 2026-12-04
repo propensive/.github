@@ -18,7 +18,7 @@ const { onRequest } = require("firebase-functions/v2/https");
 // is explicit so that this is not a proxy to any propensive repository, or to any name a
 // visitor types.
 const TOOLS = new Set([
-  "flame", "fume", "fuel", "flare", "tel", "lira", "xek", "fury", "fever", "orthant",
+  "flame", "fume", "fuel", "flare", "tel", "lira", "xek", "fury", "fever", "jiku",
 ]);
 
 const HOME = "https://propensive.com/";

@@ -885,7 +885,7 @@ else
   ./mill "$LAUNCHER.assembly" || fail "assembling $LAUNCHER failed"
   # The repackager lists every release of each hinted repository through the GitHub API, in
   # responses of tens of megabytes, and one which is cut short fails it ("the releases listing
-  # for propensive/soundness was cut short", which rolled back orthant 0.8.0 after a full
+  # for propensive/soundness was cut short", which rolled back Jiku 0.8.0 after a full
   # build). That is the network's doing and not the release's, so it is tried again, each time
   # from the assembly as it was built: the repackager rewrites the JAR it is given in place.
   repackaged=""
