@@ -291,6 +291,21 @@ jobs:
           RELEASE_STAGE_OUT: ${{ runner.temp }}/staged
         run: ./etc/shared release.sh ${{ inputs.version }}
 
+      # Why a part failed, where the job's own output does not say: a process the kernel killed
+      # for want of memory says nothing itself, and a tool's daemon, such as `fuel`'s, logs to its
+      # state directory rather than to the job.
+      - name: Report what the machine saw
+        if: failure()
+        run: |
+          free -m || true
+          sudo dmesg -T 2>/dev/null | grep -iE 'out of memory|oom-kill|killed process' | tail -20 || true
+          for log in ~/.local/state/*/daemon.log; do
+            [ -f "$log" ] || continue
+            echo "::group::$log"
+            tail -200 "$log"
+            echo "::endgroup::"
+          done
+
       # Jars are compressed already. Kept long enough to run the publishing job again.
       - uses: actions/upload-artifact@v4
         with:

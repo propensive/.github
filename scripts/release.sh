@@ -695,13 +695,20 @@ if [[ -n "$ASSEMBLE" ]]; then
 
 else
 
+  # In a part's own job, each mill target runs in a Mill of its own, which exits once it is done:
+  # a daemon would keep everything the part compiled in its heap while the next target runs, and a
+  # target which runs a tool of its own, as Soundness's documentation runs `fuel compile`, would
+  # share the machine's memory with it.
+  MILL=(./mill)
+  [[ "$PHASE" != stage ]] || MILL=(./mill --no-daemon)
+
   # Every released module must resolve to exactly this version before anything leaves the machine.
   # The env var makes all modules resolve identically, so a handful of probes suffice.
   probe() {
     while read -r modules; do
       [[ -z "$modules" ]] && continue
       for module in $modules; do
-        resolved=$(./mill show "$module.publishVersion" | tr -d '"')
+        resolved=$("${MILL[@]}" show "$module.publishVersion" | tr -d '"')
         [[ "$resolved" == "$VERSION" ]] ||
           fail "$module.publishVersion=$resolved, expected $VERSION"
       done
@@ -716,7 +723,7 @@ else
     [[ -n "${targets// /}" ]] || fail "$CONFIG: the group '$group' names no target"
     for target in $targets; do
       note "building $target, for the group '$group'"
-      ./mill "$target" || fail "building $target failed"
+      "${MILL[@]}" "$target" || fail "building $target failed"
       last=$target
     done
     dest="out/${last//.//}.dest"
