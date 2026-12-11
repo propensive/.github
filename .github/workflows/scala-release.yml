@@ -307,7 +307,7 @@ jobs:
           done
 
       # Jars are compressed already. Kept long enough to run the publishing job again.
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v7
         with:
           name: ${{ matrix.group }}
           path: ${{ runner.temp }}/staged
@@ -335,7 +335,7 @@ jobs:
         run: git fetch origin 'refs/notes/ci-attestation:refs/notes/ci-attestation' || true
 
       # A directory for each group, named after it, which is what release.sh reads.
-      - uses: actions/download-artifact@v4
+      - uses: actions/download-artifact@v8
         with:
           path: ${{ runner.temp }}/staged
 
