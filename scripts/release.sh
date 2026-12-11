@@ -961,6 +961,29 @@ upload_batch() {
   return 1
 }
 
+# Runs one `gh` call which is safe to repeat (a read, or an edit which sets a value), retrying a
+# transient failure, and prints its output only once it has succeeded, so a failed attempt's error
+# body never reaches a caller capturing the output.
+#
+# GitHub answers an API call with a 502 or a 504 now and then, under load: 0.82.0's publishing job
+# uploaded all 772 jars and then stopped on a 504 from the request for the draft's id, and had to
+# be run again from the start.
+retrying() {
+  local out attempt attempts=5
+  for (( attempt = 1; ; attempt++ )); do
+    if out=$("$@"); then
+      [[ -z "$out" ]] || printf '%s\n' "$out"
+      return 0
+    fi
+    if (( attempt == attempts )); then
+      note "\`$1 $2 …\` failed $attempts times; giving up"
+      return 1
+    fi
+    note "\`$1 $2 …\` failed (attempt $attempt of $attempts); retrying in $((10 * attempt))s"
+    sleep $((10 * attempt))
+  done
+}
+
 if [[ -z "$LAUNCHER" ]]; then
 
   # A release with groups is not rolled back, so its publishing job may be run again after a
@@ -996,23 +1019,23 @@ if [[ -z "$LAUNCHER" ]]; then
 
   # By release id through the REST API: `gh release view --json assets` does not expose the
   # digest, and `releases/tags/<tag>` serves only published releases — this one is still a draft.
-  RELEASE_ID=$(gh api "repos/$REPO/releases?per_page=100" \
+  RELEASE_ID=$(retrying gh api "repos/$REPO/releases?per_page=100" \
     --jq ".[] | select(.tag_name == \"$TAG\" and .draft) | .id" | head -1)
   [[ "$RELEASE_ID" =~ ^[0-9]+$ ]] || fail "could not find the draft release $TAG through the API"
 
   verify_digests "$RELEASE_ID"
 
-  uploaded=$(gh api "repos/$REPO/releases/$RELEASE_ID/assets?per_page=100" --paginate --jq '.[].name' | wc -l | tr -d ' ')
+  uploaded=$(retrying gh api "repos/$REPO/releases/$RELEASE_ID/assets?per_page=100" --paginate --jq '.[].name' | wc -l | tr -d ' ')
   [[ "$uploaded" == "$total" ]] ||
     fail "the draft release has $uploaded assets but $total were staged"
 
   NOTES=$(mktemp)
   "$PROPENSIVE_SHARED" release_notes.py "$VERSION" > "$NOTES" || fail "generating the notes failed"
   [[ -s "$NOTES" ]] || fail "the generated notes are empty"
-  gh release edit "$TAG" --repo "$REPO" --notes-file "$NOTES" >/dev/null ||
+  retrying gh release edit "$TAG" --repo "$REPO" --notes-file "$NOTES" >/dev/null ||
     fail "could not write the release notes"
   publish_descriptors
-  gh release edit "$TAG" --repo "$REPO" --draft=false >/dev/null ||
+  retrying gh release edit "$TAG" --repo "$REPO" --draft=false >/dev/null ||
     fail "could not publish the draft"
 
 else
@@ -1025,7 +1048,7 @@ else
     --notes "Publishing…" "${assets[@]}" >/dev/null || fail "could not create the release"
   published="yes"
 
-  RELEASE_ID=$(gh api "repos/$REPO/releases/tags/$TAG" --jq .id)
+  RELEASE_ID=$(retrying gh api "repos/$REPO/releases/tags/$TAG" --jq .id)
   verify_digests "$RELEASE_ID"
 
   # Step 2: the launcher, repackaged against the now-published libraries. The `burdock.externalize`
@@ -1089,7 +1112,7 @@ else
   # checksum, which downloads the right one, verifies it, replaces itself and re-invokes.
   MANIFEST=$(mktemp)
   for _ in $(seq 1 60); do
-    gh api "repos/$REPO/releases/$RELEASE_ID" --jq \
+    retrying gh api "repos/$REPO/releases/$RELEASE_ID" --jq \
       ".assets[] | select((.name | startswith(\"$NAME-\")) and (.name | endswith(\".jar\") | not))
        | .name + \"\\t\" + .browser_download_url + \"\\t\" + (.digest // \"\" | sub(\"sha256:\"; \"\"))" \
       > "$MANIFEST"
@@ -1141,7 +1164,7 @@ else
   NOTES=$(mktemp)
   "$PROPENSIVE_SHARED" release_notes.py "$VERSION" > "$NOTES" || fail "generating the notes failed"
   [[ -s "$NOTES" ]] || fail "the generated notes are empty"
-  gh release edit "$TAG" --repo "$REPO" --notes-file "$NOTES" >/dev/null ||
+  retrying gh release edit "$TAG" --repo "$REPO" --notes-file "$NOTES" >/dev/null ||
     fail "could not write the release notes"
 
 fi
