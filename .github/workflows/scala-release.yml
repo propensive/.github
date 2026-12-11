@@ -281,6 +281,15 @@ jobs:
           key: coursier-${{ hashFiles('build.mill') }}
           restore-keys: coursier-
 
+      # An identity for any commit a part's build makes, such as a documentation fence which
+      # commits in a scratch repository: a developer's machine has one, and a runner does not. It
+      # must be in the configuration file, and not in GIT_CONFIG_* variables, since a tool's
+      # daemon, such as `fuel`'s, starts with a cleaned environment which keeps HOME alone.
+      - name: Give Git an identity
+        run: |
+          git config --global user.name >/dev/null || git config --global user.name 'github-actions[bot]'
+          git config --global user.email >/dev/null || git config --global user.email '41898282+github-actions[bot]@users.noreply.github.com'
+
       - name: Stage the group
         env:
           GITHUB_TOKEN: ${{ github.token }}
