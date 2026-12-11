@@ -33,9 +33,23 @@
 #   after      a command run once the release is public, which cannot fail it; may be repeated
 #   env        `NAME value`, a variable set for the build and staging, and nothing before them;
 #              may be repeated. It may not replace a variable which is already set
+#   group      `<group> <target>…`, a part of the release staged in a job of its own; may be
+#              repeated, once for each part. Its mill targets are run in order, and the last one
+#              stages the part: what it writes into its `Task.dest` (`out/<path>.dest`) is that
+#              part's assets. With groups there is no `build` and no `release.stage`, and the
+#              release is made in phases (RELEASE_PHASE, below); a library's release alone may
+#              have them
 #
 # Two things are deliberately NOT declared, because they can be derived: the library list (the
 # filenames `release.stage` produces) and the version pin (`val <name>Version` in build.mill).
+#
+# RELEASE_PHASE runs one phase of a release with groups, each in a job of its own, as
+# scala-release.yml does: `gate` runs the gates alone; `stage` builds and stages the group
+# RELEASE_GROUP into the directory RELEASE_STAGE_OUT; and `publish` publishes what the groups
+# staged, from RELEASE_STAGED, which holds a directory for each group, named after it. The
+# default, `all`, does everything in one process, as for a release without groups. A release with
+# groups is never rolled back: a part which fails is built again by running its job again, while
+# the tag stays, and nothing is published until every part is staged.
 #
 # Environment: GITHUB_TOKEN authenticates `gh` and lifts the API rate limit; RELEASE_REPO
 # overrides `propensive/<name>`; RELEASE_DRY_RUN=1 runs every gate, builds, stages and prints the
@@ -92,7 +106,7 @@ config() {
 
 # A typo in a key would otherwise be silently ignored — and a mistyped `migration` or `probes`
 # silently drops a gate, which is exactly the kind of failure a release must not have.
-KNOWN=" name title build launcher hints probes migration verify tag assemble after env "
+KNOWN=" name title build launcher hints probes migration verify tag assemble after env group "
 while read -r key _; do
   [[ -z "$key" || "$key" == \#* ]] && continue
   [[ "$KNOWN" == *" $key "* ]] || fail "$CONFIG: unknown key '$key'"
@@ -110,6 +124,32 @@ REPO=${RELEASE_REPO:-propensive/$NAME}
 
 ASSEMBLE=$(config assemble)
 [[ -z "$ASSEMBLE" || -z "$LAUNCHER" ]] || fail "$CONFIG: 'assemble' and 'launcher' cannot both be set"
+
+# The groups, by name, in the order they are declared.
+GROUPS_DECLARED=$(config group | awk '{ print $1 }' | tr '\n' ' ')
+GROUPS_DECLARED=${GROUPS_DECLARED% }
+if [[ -n "$GROUPS_DECLARED" ]]; then
+  [[ -z "$(config build)" ]] || fail "$CONFIG: 'build' and 'group' cannot both be set"
+  [[ -z "$ASSEMBLE" && -z "$LAUNCHER" ]] ||
+    fail "$CONFIG: a release with groups is a library's, without 'assemble' or 'launcher'"
+  [[ -z "$(tr ' ' '\n' <<< "$GROUPS_DECLARED" | sort | uniq -d)" ]] ||
+    fail "$CONFIG: a group is declared more than once"
+fi
+
+PHASE=${RELEASE_PHASE:-all}
+case "$PHASE" in
+  all) ;;
+  gate|stage|publish)
+    [[ -n "$GROUPS_DECLARED" ]] || fail "RELEASE_PHASE=$PHASE needs a release with groups, and $CONFIG declares none" ;;
+  *) fail "RELEASE_PHASE is '$PHASE', which is none of all, gate, stage and publish" ;;
+esac
+if [[ "$PHASE" == stage ]]; then
+  [[ " $GROUPS_DECLARED " == *" ${RELEASE_GROUP:-} "* ]] ||
+    fail "RELEASE_GROUP is '${RELEASE_GROUP:-}', which is not a group of $CONFIG ($GROUPS_DECLARED)"
+  [[ -n "${RELEASE_STAGE_OUT:-}" ]] || fail "RELEASE_STAGE_OUT, where the group is staged, is unset"
+fi
+[[ "$PHASE" != publish || -n "${RELEASE_STAGED:-}" ]] ||
+  fail "RELEASE_STAGED, where the groups were staged, is unset"
 
 # The tag is the version, unless the repository's tags carry a prefix: xek's were `xek-0.10`. Either
 # may be given as the argument; in the workflow the tag arrives as GITHUB_REF_NAME, and must carry
@@ -132,12 +172,16 @@ else
   [[ "$VERSION" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]] || fail "'$VERSION' is not of the form X.Y.Z"
 fi
 
-note "$TITLE $VERSION from $REPO$([[ "$DRY_RUN" == 1 ]] && echo ' (dry run)')"
+note "$TITLE $VERSION from $REPO$([[ "$PHASE" == all ]] || echo ", the $PHASE phase${RELEASE_GROUP:+ of $RELEASE_GROUP}")$([[ "$DRY_RUN" == 1 ]] && echo ' (dry run)')"
 
 # ---------------------------- PHASE A: GATES ----------------------------
 #
 # Nothing has been published yet, so a failure here simply exits: the tag stays, and the fix is
 # a new commit and a re-tag. Past this phase the rollback trap below is armed.
+#
+# In a release with groups, they are run by the `gate` phase alone, before any part is built.
+
+gates() {
 
 command -v gh >/dev/null 2>&1 || fail "the GitHub CLI (gh) is required"
 gh auth status >/dev/null 2>&1 || fail "gh is not authenticated"
@@ -200,20 +244,29 @@ if ! RUNS=$(gh api "repos/$REPO/actions/runs?head_sha=$HEAD_SHA&per_page=100" \
            | [.name, .status, (.conclusion // "-")] | @tsv' 2>/dev/null); then
   fail "could not read the CI runs for ${HEAD_SHA:0:12} from $REPO"
 fi
-[[ -n "$RUNS" ]] || fail "no CI run on ${HEAD_SHA:0:12}; a release is cut from a commit CI has passed"
+# A dry run may rehearse a commit which CI has not yet passed, as it may one not yet tagged: there,
+# this gate is reported, and does not stop the rehearsal.
+ci_fail() {
+  [[ "$DRY_RUN" == 1 ]] || fail "$1"
+  note "dry run: $1; a real release would stop here"
+}
 
 successes=0
+[[ -n "$RUNS" ]] || ci_fail "no CI run on ${HEAD_SHA:0:12}; a release is cut from a commit CI has passed"
 while IFS=$'\t' read -r run_name status conclusion; do
   [[ -z "$run_name" ]] && continue
   case "$status:$conclusion" in
     completed:success)                 successes=$((successes + 1)) ;;
     completed:skipped|completed:neutral) ;;
-    completed:*) fail "the '$run_name' run on ${HEAD_SHA:0:12} concluded $conclusion" ;;
-    *)           fail "the '$run_name' run on ${HEAD_SHA:0:12} is still $status; wait for CI" ;;
+    completed:*) ci_fail "the '$run_name' run on ${HEAD_SHA:0:12} concluded $conclusion" ;;
+    *)           ci_fail "the '$run_name' run on ${HEAD_SHA:0:12} is still $status; wait for CI" ;;
   esac
 done <<< "$RUNS"
-(( successes > 0 )) || fail "no CI run on ${HEAD_SHA:0:12} succeeded"
-note "CI is green on ${HEAD_SHA:0:12} ($successes successful run(s))"
+if (( successes > 0 )); then
+  note "CI is green on ${HEAD_SHA:0:12} ($successes successful run(s))"
+else
+  ci_fail "no CI run on ${HEAD_SHA:0:12} succeeded"
+fi
 
 if gh release view "$TAG" --repo "$REPO" >/dev/null 2>&1; then
   [[ "$DRY_RUN" == 1 ]] || fail "$REPO already has a release $TAG"
@@ -271,6 +324,16 @@ else
 fi
 # The pinned libraries and the compiler are resolved by the build itself, through crux
 # (propensive/crux), from their GitHub releases; nothing is installed first.
+
+}
+
+[[ "$PHASE" == stage || "$PHASE" == publish ]] || gates
+
+# A part is built on a machine of its own, where the gate commands did not run; so the tools the
+# repository runs, which a gate installs where there are no groups, are installed for it here.
+if [[ "$PHASE" == stage && -f etc/tools ]]; then
+  "$PROPENSIVE_SHARED" tools.sh || fail "installing the tools of etc/tools failed"
+fi
 
 # The `xek` builder packages the executables. Fetch and verify it before anything is published,
 # so a failed download cannot leave a half-made release behind.
@@ -551,7 +614,14 @@ while read -r variable value; do
   ENVIRONMENT+=("$variable=$value")
 done < <(config env)
 
-trap rollback EXIT
+if [[ "$PHASE" == gate ]]; then
+  note "every gate passed; the groups ($GROUPS_DECLARED) may be staged"
+  exit 0
+fi
+
+# A release with groups is not rolled back: a part which fails is staged again by running its job
+# again, and nothing is published before every part is staged.
+[[ -n "$GROUPS_DECLARED" ]] || trap rollback EXIT
 
 # ---------------------------- PHASE B: BUILD AND STAGE ----------------------------
 
@@ -625,24 +695,54 @@ if [[ -n "$ASSEMBLE" ]]; then
 
 else
 
-  while read -r targets; do
-    [[ -z "$targets" ]] && continue
-    for target in $targets; do
-      note "building $target"
-      ./mill "$target" || fail "building $target failed"
-    done
-  done < <(config build)
-
   # Every released module must resolve to exactly this version before anything leaves the machine.
   # The env var makes all modules resolve identically, so a handful of probes suffice.
-  while read -r modules; do
-    [[ -z "$modules" ]] && continue
-    for module in $modules; do
-      resolved=$(./mill show "$module.publishVersion" | tr -d '"')
-      [[ "$resolved" == "$VERSION" ]] ||
-        fail "$module.publishVersion=$resolved, expected $VERSION"
+  probe() {
+    while read -r modules; do
+      [[ -z "$modules" ]] && continue
+      for module in $modules; do
+        resolved=$(./mill show "$module.publishVersion" | tr -d '"')
+        [[ "$resolved" == "$VERSION" ]] ||
+          fail "$module.publishVersion=$resolved, expected $VERSION"
+      done
+    done < <(config probes)
+  }
+
+  # Builds the group `$1` and copies what it stages into the directory `$2`, which the other
+  # groups may stage into too: an asset two groups would stage is a mistake, and fails.
+  stage_group() {
+    local group=$1 out=$2 targets target last="" dest file base staged=0
+    targets=$(config group | awk -v group="$group" '$1 == group { $1 = ""; print }')
+    [[ -n "${targets// /}" ]] || fail "$CONFIG: the group '$group' names no target"
+    for target in $targets; do
+      note "building $target, for the group '$group'"
+      ./mill "$target" || fail "building $target failed"
+      last=$target
     done
-  done < <(config probes)
+    dest="out/${last//.//}.dest"
+    [[ -d "$dest" ]] || fail "the group '$group' ends with $last, which wrote nothing into $dest"
+    mkdir -p "$out"
+    for file in "$dest"/*; do
+      [[ -f "$file" ]] || continue
+      base=$(basename "$file")
+      [[ ! -e "$out/$base" ]] || fail "$base is staged by more than one group"
+      cp "$file" "$out/$base"
+      staged=$((staged + 1))
+    done
+    (( staged > 0 )) || fail "the group '$group' staged nothing"
+    note "the group '$group' staged $staged files"
+  }
+
+  if [[ -z "$GROUPS_DECLARED" ]]; then
+
+    while read -r targets; do
+      [[ -z "$targets" ]] && continue
+      for target in $targets; do
+        note "building $target"
+        ./mill "$target" || fail "building $target failed"
+      done
+    done < <(config build)
+    probe
 
   # `release.stage` builds every released jar into one directory under its release asset name, with
   # its POM and ivy.xml embedded under META-INF/maven/, so the jar alone describes itself — and
@@ -651,9 +751,41 @@ else
   # uses the release as an Ivy-pattern repository. The jars become the release's assets; the
   # descriptors go to the `ivy` branch (`publish_descriptors`, below), since GitHub allows a
   # release a thousand assets and Soundness's jars alone are most of that.
-  ./mill release.stage || fail "staging the release jars failed"
+    ./mill release.stage || fail "staging the release jars failed"
+    STAGE_DIR="out/release/stage.dest"
 
-  STAGE_DIR="out/release/stage.dest"
+  elif [[ "$PHASE" == stage ]]; then
+
+    probe
+    stage_group "$RELEASE_GROUP" "$RELEASE_STAGE_OUT"
+    note "the group '$RELEASE_GROUP' is staged in $RELEASE_STAGE_OUT"
+    exit 0
+
+  elif [[ "$PHASE" == publish ]]; then
+
+    # What each group's job staged, in a directory named after the group, gathered into one.
+    STAGE_DIR=$(mktemp -d)
+    for group in $GROUPS_DECLARED; do
+      [[ -d "$RELEASE_STAGED/$group" ]] ||
+        fail "nothing was staged for the group '$group' in $RELEASE_STAGED"
+      for file in "$RELEASE_STAGED/$group"/*; do
+        [[ -f "$file" ]] || continue
+        base=$(basename "$file")
+        [[ ! -e "$STAGE_DIR/$base" ]] || fail "$base is staged by more than one group"
+        cp "$file" "$STAGE_DIR/$base"
+      done
+    done
+
+  else
+
+    # Every group in turn, in this one process: a rehearsal of the jobs the workflow runs.
+    probe
+    STAGE_DIR=$(mktemp -d)
+    for group in $GROUPS_DECLARED; do
+      stage_group "$group" "$STAGE_DIR"
+    done
+
+  fi
   mapfile -t jars < <(find "$STAGE_DIR" -maxdepth 1 -name '*.jar' | sort)
   mapfile -t descriptors < <(find "$STAGE_DIR" -maxdepth 1 -name '*.ivy.xml' | sort)
   count=${#jars[@]}
@@ -674,7 +806,8 @@ else
 
   # Installed over whatever publishLocal left, so that a launcher's compile classpath holds exactly
   # the bytes being released — which is what Burdock hashes and matches against the release assets.
-  "$PROPENSIVE_SHARED" sync_releases.py --staged "$STAGE_DIR"
+  # A release with groups has no launcher, and its publishing job built nothing to install over.
+  [[ -n "$GROUPS_DECLARED" ]] || "$PROPENSIVE_SHARED" sync_releases.py --staged "$STAGE_DIR"
 
 fi
 
@@ -822,6 +955,21 @@ upload_batch() {
 }
 
 if [[ -z "$LAUNCHER" ]]; then
+
+  # A release with groups is not rolled back, so its publishing job may be run again after a
+  # failure which left a draft: a draft is seen by nobody, and is made again from the start. A
+  # release already published is never touched.
+  if [[ -n "$GROUPS_DECLARED" ]]; then
+    if gh api "repos/$REPO/releases/tags/$TAG" >/dev/null 2>&1; then
+      fail "$REPO already has a published release $TAG"
+    fi
+    for draft in $(gh api "repos/$REPO/releases?per_page=100" \
+                   --jq ".[] | select(.tag_name == \"$TAG\" and .draft) | .id"); do
+      gh api -X DELETE "repos/$REPO/releases/$draft" >/dev/null ||
+        fail "could not delete the earlier draft of $TAG"
+      note "deleted an earlier draft of $TAG, left by a failed attempt"
+    done
+  fi
 
   gh release create "$TAG" --repo "$REPO" --draft --title "$TITLE $VERSION" \
     --notes "Publishing…" >/dev/null || fail "could not create the draft release"
