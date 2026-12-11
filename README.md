@@ -173,7 +173,10 @@ one substantive difference from the three scripts this replaced. The calling job
   [Signed executables](#signed-executables)).
 
 If anything fails after that, the release **and the tag** are deleted from origin, so the retry
-is `git tag -d 1.2.3 && git tag -s 1.2.3 && git push --tags` once the cause is fixed.
+is `git tag -d 1.2.3 && git tag -s 1.2.3 && git push --tags` once the cause is fixed — except
+in a release made in parts, which keeps the tag, so that a part which failed can be run again
+(see [A release in parts](#a-release-in-parts-group)). A dry run reports a commit which CI has
+not yet passed, as it does one not yet tagged, and goes on.
 `RELEASE_DRY_RUN=1` runs every gate, builds, stages and prints the notes without publishing,
 and previews the pull requests the release would open in its consumers.
 
@@ -197,6 +200,7 @@ silently drop a gate.
 | `assemble` | a command writing the release's assets into `$RELEASE_ASSETS`, in place of the Mill build and `release.stage` |
 | `after` | a command run once the release is public, which cannot fail it; may be repeated |
 | `env` | `NAME value`, a variable set for the build and staging and nothing before them; may be repeated, and may not replace a variable which is already set |
+| `group` | `<group> <target>…`, a part of a library's release staged by a job of its own (see [A release in parts](#a-release-in-parts-group)); may be repeated, and replaces `build` and `release.stage` |
 
 The library list is *not* declared: it is read from the filenames `release.stage` produces. Nor
 is the version pin: `release.sh` looks for `val <name>Version` in `build.mill` itself.
@@ -211,6 +215,33 @@ assets, and Soundness's jars alone are most of that. crux reads
 `…/releases/download/<tag>/[artifact]-[revision](-[classifier]).[ext]` with metadata
 `https://raw.githubusercontent.com/<repo>/ivy/<version>/[module]-[revision].ivy.xml`. The script
 refuses to release a stage with jars but without their descriptors.
+
+### A release in parts: `group`
+
+A library whose release is too big for one machine declares it in parts, one `group` line each:
+a name, then the mill targets to run in order, the last of which stages the part into its
+`Task.dest`. Soundness's are its JVM components with the bundles, its Scala.js and its Scala
+Native components, and its documentation:
+
+```
+group      jvm       soundness.all.compile release.stageJvm
+group      js        soundness.js.compile release.stageJs
+group      native    soundness.native.compile release.stageNative
+group      docs      test.assembly release.docs
+```
+
+`scala-release.yml` then makes the release in jobs of its own, through `RELEASE_PHASE`: `gate`
+runs the gates; a `stage` job for each group, all at once and each on its own machine, installs
+the tools of `etc/tools`, checks the probes, and builds and stages that part, keeping it as an
+artifact named after it; and `publish`, once every part is staged, gathers them, refuses an
+asset two parts staged, and publishes them as one release. Such a release is **never rolled
+back**: a part which fails is staged again with *Re-run failed jobs*, while the tag stays, and
+nothing is published until every part is staged; a publishing job run again deletes the draft a
+failed one left. Run without `RELEASE_PHASE`, `release.sh` stages every part in turn in one
+process, which is how a release in parts is rehearsed by hand.
+
+The workflow's `dry-run` and `version` inputs rehearse a release in CI, publishing nothing:
+from a branch whose own release workflow calls this one with them, for a commit not yet tagged.
 
 ### A release that is not jars: `assemble`
 

@@ -13,6 +13,13 @@ name: Scala Release
 # writes assets and the release itself, and on failure deletes the tag it was triggered by. A
 # caller with an `etc/downstream` also passes `secrets: inherit`, for PROPAGATE_TOKEN below.
 #
+# A release whose `etc/release` declares groups (`group <name> <target>…`) is made in jobs of its
+# own, rather than in the one `release` job: `gate` runs the gates; a `stage` job for each group,
+# all at once and each on its own machine, builds and stages that part, and keeps it as an
+# artifact named after it; and `publish`, once every part is staged, publishes them together.
+# Such a release is never rolled back: a part which fails is staged again with "Re-run failed
+# jobs", while the tag stays, and nothing is published until every part is staged.
+#
 # A caller that signs its executables (committed `etc/keys/release.pub`) passes
 # `environment: release` and `secrets: inherit`; `release` is the GitHub environment holding
 # the release key's seed as the secret
@@ -29,6 +36,17 @@ on:
         description: Job timeout in minutes
         type: number
         default: 90
+      # A rehearsal: every gate, build and stage, and the notes printed, with nothing published,
+      # deleted or uploaded (RELEASE_DRY_RUN in release.sh). With `version`, it may rehearse a
+      # commit which is not yet tagged, from a branch whose own workflow calls this one.
+      dry-run:
+        description: Rehearse the release, publishing nothing
+        type: boolean
+        default: false
+      version:
+        description: The version to release, when it is not the name of the tag the run is for
+        type: string
+        default: ''
       # The caller's environment the release job runs in; none by default.
       environment:
         description: The environment holding UPGRADE_SIGNING_SEED, for a signed release
@@ -60,7 +78,23 @@ on:
         required: false
 
 jobs:
+  # Whether the release is made in one job, or in groups (see above).
+  plan:
+    runs-on: ubuntu-latest
+    outputs:
+      groups: ${{ steps.groups.outputs.groups }}
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          ref: ${{ github.ref }}
+      - name: Read the groups of etc/release
+        id: groups
+        run: |
+          echo "groups=$(awk '$1 == "group" { print $2 }' etc/release | jq -Rsc 'split("\n") | map(select(. != ""))')" >> "$GITHUB_OUTPUT"
+
   release:
+    needs: plan
+    if: needs.plan.outputs.groups == '[]'
     runs-on: ubuntu-latest
     timeout-minutes: ${{ inputs.timeout }}
     # An empty name runs the job in no environment, as before.
@@ -121,10 +155,205 @@ jobs:
           GITHUB_TOKEN: ${{ github.token }}
           PROPAGATE_TOKEN: ${{ secrets.PROPAGATE_TOKEN }}
           RELEASE_ALLOW_SNAPSHOTS: ${{ vars.RELEASE_ALLOW_SNAPSHOTS }}
+          RELEASE_DRY_RUN: ${{ inputs.dry-run && '1' || '0' }}
           # Only in this step, and release.sh unsets it before running anything else.
           UPGRADE_SIGNING_SEED: ${{ secrets.UPGRADE_SIGNING_SEED }}
           MILL_SONATYPE_USERNAME: ${{ secrets.MILL_SONATYPE_USERNAME }}
           MILL_SONATYPE_PASSWORD: ${{ secrets.MILL_SONATYPE_PASSWORD }}
           MILL_PGP_SECRET_BASE64: ${{ secrets.MILL_PGP_SECRET_BASE64 }}
           MILL_PGP_PASSPHRASE: ${{ secrets.MILL_PGP_PASSPHRASE }}
-        run: ./etc/shared release.sh
+        run: ./etc/shared release.sh ${{ inputs.version }}
+
+  # A release with groups, in phases: the gates, then every group at once, then the publishing.
+  gate:
+    needs: plan
+    if: needs.plan.outputs.groups != '[]'
+    runs-on: ubuntu-latest
+    timeout-minutes: ${{ inputs.timeout }}
+    steps:
+      # The tag, and the whole history: release.sh needs the previous release tag to assemble the
+      # changelog, and Soundness's attestation gate recomputes the filtered tree of the commit.
+      - uses: actions/checkout@v5
+        with:
+          ref: ${{ github.ref }}
+          fetch-depth: 0
+
+      # Attestation notes live on a ref Actions does not fetch by default. Every repository but
+      # Soundness has nothing to fetch; `|| true` so that a missing ref reaches the gate in
+      # release.sh as a readable error rather than failing the checkout.
+      - name: Fetch CI attestation notes
+        run: git fetch origin 'refs/notes/ci-attestation:refs/notes/ci-attestation' || true
+
+      # The toolchain pin lives in the caller's build.mill, exactly as in scala-ci.yml.
+      - name: Read version pins
+        id: pins
+        run: |
+          echo "scala=$(sed -n 's/.*SOUNDNESS_SCALA_RELEASE", "\(.*\)").*/\1/p' build.mill)" >> "$GITHUB_OUTPUT"
+
+      - uses: actions/setup-java@v5
+        with:
+          distribution: temurin
+          java-version: 25
+
+      # The same three caches as scala-ci.yml, keyed the same way — and deliberately NOT `out/`.
+      # A release builds from a cold tree, which is what the `./mill clean` in every superseded
+      # release script was defending against: a warm `out/` can re-serve a `publishVersion`
+      # computed before the tag existed (this is how 0.64.0 shipped 0.63.0 plugin jars).
+      - name: Cache pinned libraries
+        uses: actions/cache@v5
+        with:
+          path: ~/.ivy2/local/dev.propensive
+          key: deps-${{ hashFiles('etc/refs') }}
+      - name: Cache proscala toolchain
+        uses: actions/cache@v5
+        with:
+          path: ~/.cache/soundness/proscala
+          key: proscala-${{ steps.pins.outputs.scala }}
+      - name: Cache coursier
+        uses: actions/cache@v5
+        with:
+          path: ~/.cache/coursier
+          key: coursier-${{ hashFiles('build.mill') }}
+          restore-keys: coursier-
+
+      - name: Run the gates
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+          RELEASE_ALLOW_SNAPSHOTS: ${{ vars.RELEASE_ALLOW_SNAPSHOTS }}
+          RELEASE_DRY_RUN: ${{ inputs.dry-run && '1' || '0' }}
+          RELEASE_PHASE: gate
+        run: ./etc/shared release.sh ${{ inputs.version }}
+
+  stage:
+    needs: [plan, gate]
+    if: needs.plan.outputs.groups != '[]'
+    runs-on: ubuntu-latest
+    timeout-minutes: ${{ inputs.timeout }}
+    strategy:
+      # Every part is staged, whichever fails, so that only those which failed need running again.
+      fail-fast: false
+      matrix:
+        group: ${{ fromJSON(needs.plan.outputs.groups) }}
+    name: stage (${{ matrix.group }})
+    steps:
+      # The tag, and the whole history: release.sh needs the previous release tag to assemble the
+      # changelog, and Soundness's attestation gate recomputes the filtered tree of the commit.
+      - uses: actions/checkout@v5
+        with:
+          ref: ${{ github.ref }}
+          fetch-depth: 0
+
+      # Attestation notes live on a ref Actions does not fetch by default. Every repository but
+      # Soundness has nothing to fetch; `|| true` so that a missing ref reaches the gate in
+      # release.sh as a readable error rather than failing the checkout.
+      - name: Fetch CI attestation notes
+        run: git fetch origin 'refs/notes/ci-attestation:refs/notes/ci-attestation' || true
+
+      # The toolchain pin lives in the caller's build.mill, exactly as in scala-ci.yml.
+      - name: Read version pins
+        id: pins
+        run: |
+          echo "scala=$(sed -n 's/.*SOUNDNESS_SCALA_RELEASE", "\(.*\)").*/\1/p' build.mill)" >> "$GITHUB_OUTPUT"
+
+      - uses: actions/setup-java@v5
+        with:
+          distribution: temurin
+          java-version: 25
+
+      # The same three caches as scala-ci.yml, keyed the same way — and deliberately NOT `out/`.
+      # A release builds from a cold tree, which is what the `./mill clean` in every superseded
+      # release script was defending against: a warm `out/` can re-serve a `publishVersion`
+      # computed before the tag existed (this is how 0.64.0 shipped 0.63.0 plugin jars).
+      - name: Cache pinned libraries
+        uses: actions/cache@v5
+        with:
+          path: ~/.ivy2/local/dev.propensive
+          key: deps-${{ hashFiles('etc/refs') }}
+      - name: Cache proscala toolchain
+        uses: actions/cache@v5
+        with:
+          path: ~/.cache/soundness/proscala
+          key: proscala-${{ steps.pins.outputs.scala }}
+      - name: Cache coursier
+        uses: actions/cache@v5
+        with:
+          path: ~/.cache/coursier
+          key: coursier-${{ hashFiles('build.mill') }}
+          restore-keys: coursier-
+
+      # An identity for any commit a part's build makes, such as a documentation fence which
+      # commits in a scratch repository: a developer's machine has one, and a runner does not. It
+      # must be in the configuration file, and not in GIT_CONFIG_* variables, since a tool's
+      # daemon, such as `fuel`'s, starts with a cleaned environment which keeps HOME alone.
+      - name: Give Git an identity
+        run: |
+          git config --global user.name >/dev/null || git config --global user.name 'github-actions[bot]'
+          git config --global user.email >/dev/null || git config --global user.email '41898282+github-actions[bot]@users.noreply.github.com'
+
+      - name: Stage the group
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+          RELEASE_ALLOW_SNAPSHOTS: ${{ vars.RELEASE_ALLOW_SNAPSHOTS }}
+          RELEASE_DRY_RUN: ${{ inputs.dry-run && '1' || '0' }}
+          RELEASE_PHASE: stage
+          RELEASE_GROUP: ${{ matrix.group }}
+          RELEASE_STAGE_OUT: ${{ runner.temp }}/staged
+        run: ./etc/shared release.sh ${{ inputs.version }}
+
+      # Why a part failed, where the job's own output does not say: a process the kernel killed
+      # for want of memory says nothing itself, and a tool's daemon, such as `fuel`'s, logs to its
+      # state directory rather than to the job.
+      - name: Report what the machine saw
+        if: failure()
+        run: |
+          free -m || true
+          sudo dmesg -T 2>/dev/null | grep -iE 'out of memory|oom-kill|killed process' | tail -20 || true
+          for log in ~/.local/state/*/daemon.log; do
+            [ -f "$log" ] || continue
+            echo "::group::$log"
+            tail -200 "$log"
+            echo "::endgroup::"
+          done
+
+      # Jars are compressed already. Kept long enough to run the publishing job again.
+      - uses: actions/upload-artifact@v7
+        with:
+          name: ${{ matrix.group }}
+          path: ${{ runner.temp }}/staged
+          if-no-files-found: error
+          compression-level: 0
+          retention-days: 14
+
+  publish:
+    needs: [plan, stage]
+    if: needs.plan.outputs.groups != '[]'
+    runs-on: ubuntu-latest
+    timeout-minutes: ${{ inputs.timeout }}
+    steps:
+      # The tag, and the whole history: release.sh needs the previous release tag to assemble the
+      # changelog, and Soundness's attestation gate recomputes the filtered tree of the commit.
+      - uses: actions/checkout@v5
+        with:
+          ref: ${{ github.ref }}
+          fetch-depth: 0
+
+      # Attestation notes live on a ref Actions does not fetch by default. Every repository but
+      # Soundness has nothing to fetch; `|| true` so that a missing ref reaches the gate in
+      # release.sh as a readable error rather than failing the checkout.
+      - name: Fetch CI attestation notes
+        run: git fetch origin 'refs/notes/ci-attestation:refs/notes/ci-attestation' || true
+
+      # A directory for each group, named after it, which is what release.sh reads.
+      - uses: actions/download-artifact@v8
+        with:
+          path: ${{ runner.temp }}/staged
+
+      - name: Publish the release
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+          RELEASE_ALLOW_SNAPSHOTS: ${{ vars.RELEASE_ALLOW_SNAPSHOTS }}
+          RELEASE_DRY_RUN: ${{ inputs.dry-run && '1' || '0' }}
+          PROPAGATE_TOKEN: ${{ secrets.PROPAGATE_TOKEN }}
+          RELEASE_PHASE: publish
+          RELEASE_STAGED: ${{ runner.temp }}/staged
+        run: ./etc/shared release.sh ${{ inputs.version }}
