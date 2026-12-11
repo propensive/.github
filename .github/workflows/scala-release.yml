@@ -13,6 +13,13 @@ name: Scala Release
 # writes assets and the release itself, and on failure deletes the tag it was triggered by. A
 # caller with an `etc/downstream` also passes `secrets: inherit`, for PROPAGATE_TOKEN below.
 #
+# A release whose `etc/release` declares groups (`group <name> <target>…`) is made in jobs of its
+# own, rather than in the one `release` job: `gate` runs the gates; a `stage` job for each group,
+# all at once and each on its own machine, builds and stages that part, and keeps it as an
+# artifact named after it; and `publish`, once every part is staged, publishes them together.
+# Such a release is never rolled back: a part which fails is staged again with "Re-run failed
+# jobs", while the tag stays, and nothing is published until every part is staged.
+#
 # A caller that signs its executables (committed `etc/keys/release.pub`) passes
 # `environment: release` and `secrets: inherit`; `release` is the GitHub environment holding
 # the release key's seed as the secret
