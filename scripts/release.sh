@@ -770,6 +770,12 @@ else
 
   elif [[ "$PHASE" == publish ]]; then
 
+    # Publishing starts again from nothing (an earlier draft is deleted), and the groups' staged
+    # jars outlive a failed run as its artifacts, so this job alone can be run again.
+    if [[ -n "${GITHUB_RUN_ID:-}" ]]; then
+      trap '(( $? == 0 )) || note "to publish again from what was staged, without building anything: gh run rerun $GITHUB_RUN_ID --repo $REPO --failed"' EXIT
+    fi
+
     # What each group's job staged, in a directory named after the group, gathered into one.
     STAGE_DIR=$(mktemp -d)
     for group in $GROUPS_DECLARED; do
@@ -984,25 +990,69 @@ retrying() {
   done
 }
 
+# Lists the releases of this tag, one `<id> <draft>` line each, retrying a transient failure.
+#
+# Through GraphQL, asking for nothing but the id, tag and state of the latest hundred releases,
+# drafts included. The REST listing (`repos/<repo>/releases`) carries every release's assets:
+# for Soundness's hundred releases of some seven hundred jars each it is 31 MB, which takes GitHub
+# ten seconds to answer, and so often longer than it allows itself before answering 504. That
+# stopped 0.82.0 after its uploads and 0.83.0 before them. And on an HTTP error `gh api` skips
+# `--jq` and prints the error body to stdout, so the output of a failed call must not be read:
+# 0.83.0's job took the words of the 504's body for draft ids.
+tag_releases() {
+  local owner=${REPO%%/*} name=${REPO#*/}
+  retrying gh api graphql -F owner="$owner" -F name="$name" -f query='
+    query($owner: String!, $name: String!) {
+      repository(owner: $owner, name: $name) {
+        releases(first: 100, orderBy: {field: CREATED_AT, direction: DESC}) {
+          nodes { databaseId tagName isDraft } } } }' \
+    --jq ".data.repository.releases.nodes[] | select(.tagName == \"$TAG\")
+          | \"\\(.databaseId) \\(.isDraft)\""
+}
+
+# Deletes a draft release, retrying a transient failure. A 404 means it is gone already, as it is
+# when an earlier attempt's request was carried out but its answer was lost.
+delete_release() {
+  local out attempt attempts=5
+  for (( attempt = 1; ; attempt++ )); do
+    out=$(gh api -X DELETE "repos/$REPO/releases/$1" 2>&1) && return 0
+    [[ "$out" != *"(HTTP 404)"* ]] || return 0
+    (( attempt < attempts )) || { note "deleting release $1 failed $attempts times: $out"; return 1; }
+    note "deleting release $1 failed (attempt $attempt of $attempts); retrying in $((10 * attempt))s"
+    sleep $((10 * attempt))
+  done
+}
+
+# Creates the draft release, retrying a transient failure. Creation is not idempotent, so before
+# each retry the releases are listed again: a request which timed out may have made the draft.
+create_draft() {
+  local attempt attempts=5
+  for (( attempt = 1; ; attempt++ )); do
+    gh release create "$TAG" --repo "$REPO" --draft --title "$TITLE $VERSION" \
+      --notes "Publishing…" >/dev/null && return 0
+    sleep $((10 * attempt))
+    tag_releases | grep -q ' true$' && return 0
+    (( attempt < attempts )) || { note "creating the draft failed $attempts times"; return 1; }
+    note "creating the draft failed (attempt $attempt of $attempts); retrying"
+  done
+}
+
 if [[ -z "$LAUNCHER" ]]; then
 
   # A release with groups is not rolled back, so its publishing job may be run again after a
   # failure which left a draft: a draft is seen by nobody, and is made again from the start. A
   # release already published is never touched.
   if [[ -n "$GROUPS_DECLARED" ]]; then
-    if gh api "repos/$REPO/releases/tags/$TAG" >/dev/null 2>&1; then
-      fail "$REPO already has a published release $TAG"
-    fi
-    for draft in $(gh api "repos/$REPO/releases?per_page=100" \
-                   --jq ".[] | select(.tag_name == \"$TAG\" and .draft) | .id"); do
-      gh api -X DELETE "repos/$REPO/releases/$draft" >/dev/null ||
-        fail "could not delete the earlier draft of $TAG"
+    earlier=$(tag_releases) || fail "could not list the releases of $REPO"
+    while read -r id draft; do
+      [[ -n "$id" ]] || continue
+      [[ "$draft" == true ]] || fail "$REPO already has a published release $TAG"
+      delete_release "$id" || fail "could not delete the earlier draft of $TAG"
       note "deleted an earlier draft of $TAG, left by a failed attempt"
-    done
+    done <<< "$earlier"
   fi
 
-  gh release create "$TAG" --repo "$REPO" --draft --title "$TITLE $VERSION" \
-    --notes "Publishing…" >/dev/null || fail "could not create the draft release"
+  create_draft || fail "could not create the draft release"
   published="draft"
 
   # In batches, so each API session is short enough to retry cheaply; `--clobber` makes a
@@ -1017,10 +1067,9 @@ if [[ -z "$LAUNCHER" ]]; then
     (( start + batch < total )) && sleep 10
   done
 
-  # By release id through the REST API: `gh release view --json assets` does not expose the
-  # digest, and `releases/tags/<tag>` serves only published releases — this one is still a draft.
-  RELEASE_ID=$(retrying gh api "repos/$REPO/releases?per_page=100" \
-    --jq ".[] | select(.tag_name == \"$TAG\" and .draft) | .id" | head -1)
+  # The draft's id, for the REST calls which follow: `gh release view --json assets` does not
+  # expose the digest, and `releases/tags/<tag>` serves only published releases.
+  RELEASE_ID=$(tag_releases | sed -n 's/ true$//p' | head -1)
   [[ "$RELEASE_ID" =~ ^[0-9]+$ ]] || fail "could not find the draft release $TAG through the API"
 
   verify_digests "$RELEASE_ID"
