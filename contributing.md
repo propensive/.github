@@ -72,6 +72,20 @@ that's appropriate. Changes which break existing tests, however, are likely to
 be rejected during review.
 
 
+## Documentation and translations
+
+Documentation is written in English, and a pull request which changes it changes
+the English alone. Where a repository publishes its documentation in other
+languages, please do not translate your change, and do not worry about
+translations it leaves out of date: they are brought up to date by the
+maintainers when a release is made.
+
+Some repositories keep their documentation in a
+[Jiku](https://github.com/propensive/jiku) store beside the files in `doc/`.
+You do not need Jiku to contribute: edit the files in `doc/`, and the
+maintainer who merges your pull request will store the change.
+
+
 ## Reporting issues
 
 New issues are welcome, both as bug reports and feature suggestions. More
