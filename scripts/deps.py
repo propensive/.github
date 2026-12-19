@@ -27,7 +27,8 @@ there is rejected), and a tool is not part of the closure `walk` computes or `ch
 since a release of it exists by definition. That is what keeps the release graph acyclic:
 Soundness runs flare, flare depends on Pyrocosm, Pyrocosm depends on Soundness, and none of
 those releases waits on the others. `sync-deps.sh` installs a tool's jars (a plugin is a jar);
-`tools.sh` installs a tool's command.
+`tools.sh` installs a tool's command, for which the version is a minimum: one already installed
+at that version or a later one is left alone.
 
 Pins are TRANSITIVE: a snapshot of Pyrocosm was built against some exact Soundness, named in
 Pyrocosm's own etc/refs at that commit, and its POMs refer to that version, so a consumer
