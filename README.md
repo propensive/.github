@@ -15,7 +15,7 @@ repository in `etc/github-ref`. `etc/shared <script> …` fetches that script at
 | script | what it does |
 |---|---|
 | `sync-deps.sh` | installs every library pinned in `etc/refs`, transitively, and every tool's jars from `etc/tools`, into `~/.ivy2/local` — the pre-crux way; builds now resolve their pins themselves, and CI no longer runs this |
-| `tools.sh` | installs the commands pinned in `etc/tools` through their releases' installers |
+| `tools.sh` | installs the commands named in `etc/tools` through their releases' installers, leaving one already installed at that version or a later one |
 | `snapshot.sh <name> <base>` | publishes an unreleased build as a `snapshot-<hex>` pre-release, for others to pin |
 | `snapshot-prune.sh <name> [days]` | deletes old snapshot pre-releases |
 | `deps.py walk\|check` | the pin file's transitive closure; `check` is the gate every release runs |
@@ -87,6 +87,16 @@ be released before the other two. `sync-deps.sh` installs a tool's jars (for a p
 `make tools` runs `tools.sh`, which installs a tool's command through its release's
 `install.sh`. A repository that is both a tool to one consumer and a dependency to another is
 simply named in both files, by their respective consumers.
+
+For a command, the version in `etc/tools` is a **minimum**. A machine has one installation of
+each command, and one daemon of it, whichever repository is being worked in, so `tools.sh`
+leaves alone a command on the path whose `--version` is the version named or a later one, and
+installs the version named only where the command is missing or older. A clean machine, such
+as CI's, therefore runs exactly the version named, and a repository's suite is known to pass
+with that version and is expected to pass with any later one: a tool whose release would break
+a repository that runs it is released together with the change which mends that repository.
+`TOOLS_EXACT=1 make tools` installs the versions named regardless. A tool's jars, which
+`sync-deps.sh` installs, are always the version named.
 
 ### The flow
 
