@@ -10,8 +10,7 @@ name: Scala Release
 # `etc/github-ref`; `etc/refs` and `etc/tools`; `etc/release`; an `object release` in build.mill
 # with a `stage` task; and the `SOUNDNESS_SCALA_RELEASE` pin in build.mill. The calling job must
 # grant `permissions: contents: write` — the organisation default is read-only, and a release
-# writes assets and the release itself, and on failure deletes the tag it was triggered by. A
-# caller with an `etc/downstream` also passes `secrets: inherit`, for PROPAGATE_TOKEN below.
+# writes assets and the release itself, and on failure deletes the tag it was triggered by.
 #
 # A release whose `etc/release` declares groups (`group <name> <target>…`) is made in jobs of its
 # own, rather than in the one `release` job: `gate` runs the gates; a `stage` job for each group,
@@ -52,14 +51,7 @@ on:
         description: The environment holding UPGRADE_SIGNING_SEED, for a signed release
         type: string
         default: ''
-    # Optional. A token with contents and pull-requests write access to the repositories named in
-    # the caller's `etc/downstream`, to which the published release is proposed as draft pull
-    # requests (scripts/propagate.py); the job's own token reaches no other repository. A caller
-    # passes it with `secrets: inherit`; without it, the release is published and nothing is
-    # proposed.
     secrets:
-      PROPAGATE_TOKEN:
-        required: false
       # Declared so that the step below may name it; it is the secret of the environment the job
       # runs in, and reaches the job only when the caller passes `secrets: inherit`. Keep it there,
       # and never as a repository secret, which any workflow on any branch could read.
@@ -153,7 +145,6 @@ jobs:
       - name: Publish the release
         env:
           GITHUB_TOKEN: ${{ github.token }}
-          PROPAGATE_TOKEN: ${{ secrets.PROPAGATE_TOKEN }}
           RELEASE_ALLOW_SNAPSHOTS: ${{ vars.RELEASE_ALLOW_SNAPSHOTS }}
           RELEASE_DRY_RUN: ${{ inputs.dry-run && '1' || '0' }}
           # Only in this step, and release.sh unsets it before running anything else.
@@ -353,7 +344,6 @@ jobs:
           GITHUB_TOKEN: ${{ github.token }}
           RELEASE_ALLOW_SNAPSHOTS: ${{ vars.RELEASE_ALLOW_SNAPSHOTS }}
           RELEASE_DRY_RUN: ${{ inputs.dry-run && '1' || '0' }}
-          PROPAGATE_TOKEN: ${{ secrets.PROPAGATE_TOKEN }}
           RELEASE_PHASE: publish
           RELEASE_STAGED: ${{ runner.temp }}/staged
         run: ./etc/shared release.sh ${{ inputs.version }}
