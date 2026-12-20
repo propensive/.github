@@ -53,9 +53,7 @@
 #
 # Environment: GITHUB_TOKEN authenticates `gh` and lifts the API rate limit; RELEASE_REPO
 # overrides `propensive/<name>`; RELEASE_DRY_RUN=1 runs every gate, builds, stages and prints the
-# notes without publishing, deleting or uploading anything; PROPAGATE_TOKEN, a token with write
-# access to the repositories named in `etc/downstream`, lets the published release be proposed to
-# them (see propagate.py) — without it, nothing is proposed and the release is unaffected.
+# notes without publishing, deleting or uploading anything.
 # UPGRADE_SIGNING_SEED, the seed of the release key as 64 hexadecimal digits, signs the
 # executables of a repository with committed keys (see SIGNING below); RELEASE_ALLOW_OLDER=1
 # lets such a release through when its build id is not higher than the latest release's;
@@ -833,9 +831,6 @@ if [[ "$DRY_RUN" == 1 ]]; then
   echo
   "$PROPENSIVE_SHARED" release_notes.py "$VERSION"
   echo
-  # What the release would propose to its consumers, read from GitHub but written nowhere.
-  "$PROPENSIVE_SHARED" propagate.py --dry-run "$VERSION" ||
-    note "dry run: previewing the pull requests to consumers failed"
   note "dry run complete: $([[ -n "$ASSEMBLE" ]] && echo "$count assets assembled in $ASSETS_DIR" || echo "$count jars staged ($LIBRARIES)")"
   trap - EXIT
   exit 0
@@ -1222,16 +1217,10 @@ trap - EXIT
 note "$TAG published to https://github.com/$REPO/releases/tag/$TAG ($count assets)"
 
 # Whatever the repository does once its release is public — xek records the hashes it published in
-# a pull request of its own. Like what follows, it cannot fail a release that already exists.
+# a pull request of its own. It cannot fail a release that already exists.
 while read -r command; do
   [[ -z "$command" ]] && continue
   note "after: $command"
   ( unset SIGNING_SEED; eval "$command" ) ||
     note "\`$command\` failed; the release is published, so finish that by hand"
 done < <(config after)
-
-# Propose the release to the repositories that consume it, one draft pull request each. This runs
-# after the rollback trap is disarmed and never fails the job: the release is already public, and
-# a consumer that could not be reached is a pull request to open by hand, not a release to undo.
-"$PROPENSIVE_SHARED" propagate.py "$VERSION" ||
-  note "proposing $VERSION to its consumers failed; open those pull requests by hand"
