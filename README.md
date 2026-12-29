@@ -38,8 +38,9 @@ propensive/pyrocosm     0.2.0-3f9a1c2b7d4e    8c1e0d5a9b2f…(40 hex)
 A version `X.Y.Z` is a **release**, the jars under the GitHub Release of that tag. A version
 `X.Y.Z-<12 hex>` is a **snapshot**: an unreleased build, published by `make snapshot` in the
 upstream repository as the pre-release tagged `snapshot-<12 hex>`, where the hex is the start
-of the *filtered tree hash* of the commit it was built from (its tree minus everything
-`.dockerignore` excludes, so a rebase or a documentation change does not make a new snapshot)
+of the *filtered tree hash* of the commit it was built from (its tree minus everything its
+`etc/ci/inputs` excludes, or its `.dockerignore` where it has no such file, so a rebase or a
+documentation change does not make a new snapshot)
 and `X.Y.Z` is the version that repository declares for its next release. A snapshot sorts
 below the release it precedes, so once `X.Y.Z` is released, bumping the pin is enough.
 
