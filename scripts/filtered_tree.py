@@ -2,17 +2,19 @@
 """The filtered tree of a commit: the key a snapshot is published under.
 
 A snapshot of a library (see snapshot.sh) is named not by its commit but by the SHA of a git
-*tree object* holding the commit's tree with every `.dockerignore`-excluded path removed. Two
+*tree object* holding the commit's tree with every path removed which its list of exclusions
+names: `etc/ci/inputs`, or `.dockerignore` in a repository which does not have that. Two
 commits with the same sources, build script and resources — however they were rebased, squashed
 or amended, and whatever their documentation says — share a filtered tree, and so share a
 snapshot. This is the object Soundness's CI attestation keys on too (etc/ci/_lib.py there, of
 which this is the dependency-free extract).
 
-`.dockerignore` is read from the commit, never the working tree, so the tree is a pure function
-of the commit; a repository without one is taken whole.
+The list is in the syntax of a `.dockerignore`, whichever file holds it, and is read from the
+commit, never the working tree, so the tree is a pure function of the commit; a repository
+without one is taken whole.
 
 Usage: filtered_tree.py [commit]      prints the tree SHA (40 hex digits)
-       filtered_tree.py --list [commit]   prints the surviving paths, for tuning .dockerignore
+       filtered_tree.py --list [commit]   prints the surviving paths, for tuning the list
 
 All git plumbing, against a throwaway index, so the caller's index is never touched. The tree
 object is written to the object database; that is intentional, since it is what the snapshot
@@ -100,13 +102,19 @@ def is_excluded(path: str, patterns: list[tuple[bool, str]]) -> bool:
     return excluded
 
 
-def _load_dockerignore(commit: str) -> list[tuple[bool, str]]:
-    try:
-        data = subprocess.check_output(["git", "show", f"{commit}:.dockerignore"],
-                                       stderr=subprocess.DEVNULL)
-    except subprocess.CalledProcessError:
-        return []
-    return _parse_dockerignore(data.decode("utf-8"))
+# Where a commit's list of exclusions may be, in the order they are looked for.
+EXCLUSIONS = ("etc/ci/inputs", ".dockerignore")
+
+
+def _load_exclusions(commit: str) -> list[tuple[bool, str]]:
+    for path in EXCLUSIONS:
+        try:
+            data = subprocess.check_output(["git", "show", f"{commit}:{path}"],
+                                           stderr=subprocess.DEVNULL)
+        except subprocess.CalledProcessError:
+            continue
+        return _parse_dockerignore(data.decode("utf-8"))
+    return []
 
 
 def _ls_tree(commit: str) -> Iterable[str]:
@@ -120,7 +128,7 @@ def _ls_tree(commit: str) -> Iterable[str]:
 
 
 def excluded_paths(commit: str) -> list[str]:
-    patterns = _load_dockerignore(commit)
+    patterns = _load_exclusions(commit)
     return [path for path in _ls_tree(commit) if is_excluded(path, patterns)]
 
 
